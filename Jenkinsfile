@@ -1,39 +1,74 @@
-pipeline {
+  pipeline {
     agent any
 
     triggers {
-        githubPush()          // fire on a GitHub webhook push event
+        githubPush()                 // auto-run on every push to main
     }
 
     options {
         timestamps()
-        disableConcurrentBuilds()
+        disableConcurrentBuilds()    // don't deploy two builds at once
+    }
+
+    environment {
+        IMAGE_NAME     = 'jenkins-node-demo'
+        CONTAINER_NAME = 'jenkins-node-demo'
+        APP_PORT       = '3000'      // host port the app is exposed on
     }
 
     stages {
         stage('Checkout') {
             steps { checkout scm }
         }
+
         stage('Install') {
             steps {
                 sh 'node -v && npm -v'
                 sh 'npm ci || npm install'
             }
         }
+
         stage('Test') {
             steps { sh 'npm test' }
         }
-        stage('Build & Package') {
-            steps { sh 'tar -czf app-${BUILD_NUMBER}.tgz app.js package.json' }
+
+        // ---------- CI ends, CD begins ----------
+
+        stage('Build image') {
+            steps {
+                sh 'docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} -t ${IMAGE_NAME}:latest .'
+            }
         }
-        stage('Archive') {
-            steps { archiveArtifacts artifacts: 'app-*.tgz', fingerprint: true }
+
+        stage('Deploy') {
+            steps {
+                // Recreate strategy: drop the old container, run the new image
+                sh '''
+                    docker rm -f ${CONTAINER_NAME} 2>/dev/null || true
+                    docker run -d \
+                        --name ${CONTAINER_NAME} \
+                        --restart unless-stopped \
+                        -p ${APP_PORT}:3000 \
+                        ${IMAGE_NAME}:${BUILD_NUMBER}
+                '''
+            }
+        }
+
+        stage('Smoke test') {
+            steps {
+                // Wait for boot, then confirm the app actually responds
+                sh '''
+                    sleep 3
+                    curl -fsS http://localhost:${APP_PORT} | grep -q "Hello, World!"
+                    echo "App is live on port ${APP_PORT}"
+                '''
+            }
         }
     }
 
     post {
-        success { echo "Build #${BUILD_NUMBER} passed" }
-        failure { echo "Build #${BUILD_NUMBER} failed" }
-        always  { echo 'Pipeline complete.' }
+        success { echo "Deployed build #${BUILD_NUMBER} -> http://<EC2-PUBLIC-IP>:${APP_PORT}" }
+        failure { echo "Build or deploy #${BUILD_NUMBER} failed" }
+        always  { sh 'docker image prune -f || true' }   // reclaim disk from old images
     }
 }
